@@ -1,5 +1,6 @@
 # 🎙️ Zofia – asystent głosowy na komputer (Windows + Home Assistant + Claude) · beta
 
+
 Powiedz **„Zofia”**, poczekaj na krótki dźwięk i mów. Zofia steruje **komputerem**, **domem** (Home Assistant)
 i odpowiada na pytania przez **AI** (asystent HA – np. Claude przez OmniRoute albo Gemini). Odpowiada głosem Zofii.
 
@@ -24,7 +25,16 @@ Gdy Zofia zada pytanie, możesz odpowiedzieć **bez mówienia „Zofia”** (try
 - **mowa → tekst, odpowiedź, głos** – Home Assistant [Assist](https://www.home-assistant.io/voice_control/) (pipeline z dowolnym STT, agentem rozmowy i TTS, np. Edge TTS „Zofia”),
 - **komputer** – polecenia wykonuje sam program (menu Start, klawisze multimedialne, `shutdown`, przeglądarka).
 
-## Instalacja (Windows 10/11)
+## Najprościej: Zofia.exe (Windows 10/11)
+1. Pobierz **Zofia.exe** z [Releases](https://github.com/Webdroonix/ha-zofia-asystent/releases/latest) – bez instalowania Pythona.
+2. Uruchom. Windows może pokazać SmartScreen (program bez podpisu) → *Więcej informacji* → *Uruchom mimo to*.
+3. W oknie wpisz adres Home Assistanta i token (przycisk **„Token – jak?”**), **wybierz mikrofon**, kliknij **„Zapisz i uruchom”**.
+4. Pasek pokazuje poziom mikrofonu, a pole **„Słyszę”** – co rozpoznaje. Powiedz: **„Zofia!”**
+
+W oknie ustawisz też słowa budzące, czułość na mowę, pauzę kończącą polecenie, tryb rozmowy i uruchamianie z Windows.
+Ustawienia i model mowy są w `%APPDATA%\Zofia`.
+
+## Instalacja ze źródeł (Python)
 1. Zainstaluj **Python 3.10+** z python.org (zaznacz *Add python.exe to PATH*).
 2. Pobierz to repozytorium (*Code → Download ZIP*) i rozpakuj np. do `C:\Zofia`.
 3. W Home Assistancie: profil → **Bezpieczeństwo → Tokeny długoterminowe → Utwórz** (nazwa „Zofia”).

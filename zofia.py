@@ -33,8 +33,10 @@ import urllib.request
 import webbrowser
 import zipfile
 
-WERSJA = "0.1.1-beta"
-KATALOG = os.path.dirname(os.path.abspath(__file__))
+WERSJA = "0.2.0-beta"
+KATALOG = (os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Zofia") if getattr(sys, "frozen", False)
+           else os.path.dirname(os.path.abspath(__file__)))
+os.makedirs(KATALOG, exist_ok=True)
 PLIK_CFG = os.path.join(KATALOG, "config.json")
 PLIK_LOG = os.path.join(KATALOG, "zofia.log")
 MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-pl-0.22.zip"
@@ -51,6 +53,8 @@ DOMYSLNE = {
     "dzwiek": True,
     "rozmowa": True,               # po pytaniu Zofii słucha odpowiedzi bez słowa budzącego
     "claude_cli": True,            # „zapytaj Claude …” → polecenie `claude -p` (Claude Code)
+    "mikrofon": None,              # nazwa urządzenia wejściowego (None = domyślny Windows)
+    "prog_glosu": 2.6,             # ile razy głośniej niż szum = mowa
     "aplikacje": {                 # własne skróty: nazwa mówiona → polecenie / ścieżka
         "przeglądarka": "start chrome",
         "przeglądarkę": "start chrome",
@@ -67,8 +71,16 @@ DOMYSLNE = {
 
 
 # ------------------------------------------------------------------ pomocnicze
+UI = None   # okno (zofia_gui) podpina tu obiekt z metodami: log, status, slysze, poziom
+
+
 def log(*a):
     t = time.strftime("%H:%M:%S") + " " + " ".join(str(x) for x in a)
+    if UI:
+        try:
+            UI.log(t)
+        except Exception:
+            pass
     try:
         print(t, flush=True)
     except Exception:
@@ -416,22 +428,75 @@ def zapytaj_claude_cli(pytanie):
 
 
 # ------------------------------------------------------------------ nasłuch
+class Stop(Exception):
+    pass
+
+
+def lista_mikrofonow():
+    import sounddevice as sd
+    out, widziane = [], set()
+    for i, d in enumerate(sd.query_devices()):
+        if d["max_input_channels"] > 0:
+            api = sd.query_hostapis(d["hostapi"])["name"]
+            if "WDM-KS" in api:
+                continue
+            nazwa = d["name"]
+            if nazwa in widziane:
+                continue
+            widziane.add(nazwa)
+            out.append((i, nazwa))
+    return out
+
+
 class Ucho:
-    def __init__(self, cfg):
+    def __init__(self, cfg, stop=None):
         import sounddevice as sd
         from vosk import KaldiRecognizer, Model, SetLogLevel
         SetLogLevel(-1)
         self.cfg = cfg
+        self.stop = stop or threading.Event()
         self.q = queue.Queue()
         self.model = Model(MODEL_DIR)
         # bez ograniczonej gramatyki – imię „Zofia” może nie być w słowniku małego modelu,
         # więc rozpoznajemy swobodnie i szukamy podobnych słów (zofia, zosia, sofia, zofii…)
         self.slowa = [bez_ogonkow(w) for w in cfg["slowa_budzace"]] + ["zofi", "zosi", "sofi", "zofja", "sophia"]
         self.rec = KaldiRecognizer(self.model, RATE)
-        self.stream = sd.RawInputStream(samplerate=RATE, blocksize=1600, dtype="int16", channels=1,
-                                        callback=lambda d, f, t, s: self.q.put(bytes(d)))
+        dev = None
+        if cfg.get("mikrofon"):
+            for i, n in lista_mikrofonow():
+                if n == cfg["mikrofon"]:
+                    dev = i
+                    break
+        self.stream = sd.RawInputStream(samplerate=RATE, blocksize=1600, dtype="int16", channels=1, device=dev,
+                                        callback=self._cb)
         self.stream.start()
+        log("Mikrofon:", sd.query_devices(dev if dev is not None else sd.default.device[0])["name"])
         self.szum = self._kalibruj()
+
+    def _cb(self, d, f, t, s):
+        b = bytes(d)
+        self.q.put(b)
+        if UI:
+            try:
+                UI.poziom(min(1.0, self._rms(b) / 4000.0))
+            except Exception:
+                pass
+
+    def zamknij(self):
+        try:
+            self.stream.stop()
+            self.stream.close()
+        except Exception:
+            pass
+
+    def _get(self):
+        while True:
+            if self.stop.is_set():
+                raise Stop()
+            try:
+                return self.q.get(timeout=0.3)
+            except queue.Empty:
+                continue
 
     @staticmethod
     def _rms(b):
@@ -440,7 +505,7 @@ class Ucho:
         return (sum(x * x for x in a) / max(1, len(a))) ** 0.5
 
     def _kalibruj(self):
-        probki = [self._rms(self.q.get()) for _ in range(15)]
+        probki = [self._rms(self._get()) for _ in range(15)]
         szum = sorted(probki)[len(probki) // 2]
         log("Poziom szumu: %d" % szum)
         return max(150, szum)
@@ -452,29 +517,33 @@ class Ucho:
     def czekaj_na_slowo(self):
         self.wyczysc()
         self.rec.Reset()
+        ostatni = ""
         while True:
-            d = self.q.get()
+            d = self._get()
             if self.rec.AcceptWaveform(d):
                 txt = bez_ogonkow(json.loads(self.rec.Result()).get("text", ""))
             else:
                 txt = bez_ogonkow(json.loads(self.rec.PartialResult()).get("partial", ""))
-            if txt and txt != getattr(self, "_ostatni", ""):
-                self._ostatni = txt
-                print("\r  słyszę: " + txt[-70:].ljust(70), end="", flush=True)
+            if txt and txt != ostatni:
+                ostatni = txt
+                if UI:
+                    UI.slysze(txt[-80:])
+                else:
+                    print("\r  słyszę: " + txt[-70:].ljust(70), end="", flush=True)
             if txt and any(w in txt for w in self.slowa):
-                print()
+                if not UI:
+                    print()
                 log("Wykryto słowo budzące:", txt)
                 self.rec.Reset()
-                self._ostatni = ""
                 return
 
     def nagraj(self, czekaj_start=4.0):
         """Nagrywa polecenie do chwili ciszy. Zwraca bajty PCM 16 kHz albo b''."""
         self.wyczysc()
         audio, mowi, cisza, start = bytearray(), False, 0.0, time.time()
-        prog = self.szum * 2.6
+        prog = self.szum * float(self.cfg.get("prog_glosu", 2.6))
         while True:
-            d = self.q.get()
+            d = self._get()
             audio += d
             glos = self._rms(d) > prog
             dt = len(d) / 2 / RATE
@@ -482,11 +551,11 @@ class Ucho:
                 mowi, cisza = True, 0.0
             elif mowi:
                 cisza += dt
-            if mowi and cisza >= self.cfg["czulosc_ciszy"]:
+            if mowi and cisza >= float(self.cfg["czulosc_ciszy"]):
                 break
             if not mowi and time.time() - start > czekaj_start:
                 return b""
-            if time.time() - start > self.cfg["max_polecenie"]:
+            if time.time() - start > float(self.cfg["max_polecenie"]):
                 break
         return bytes(audio)
 
@@ -551,11 +620,74 @@ def pobierz_model():
 
 def autostart():
     startup = os.path.expandvars(r"%AppData%\Microsoft\Windows\Start Menu\Programs\Startup\Zofia.lnk")
-    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    if getattr(sys, "frozen", False):
+        cel, arg = sys.executable, "--start --ukryj"
+    else:
+        cel = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        arg = '"%s"' % os.path.abspath(__file__)
     ps = ('$s=(New-Object -ComObject WScript.Shell).CreateShortcut("%s");$s.TargetPath="%s";'
-          '$s.Arguments=\'"%s"\';$s.WorkingDirectory="%s";$s.Save()') % (startup, pyw, os.path.abspath(__file__), KATALOG)
+          "$s.Arguments='%s';$s.WorkingDirectory=\"%s\";$s.Save()") % (startup, cel, arg, KATALOG)
     subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True)
     log("Dodano do autostartu:", startup)
+
+
+def usun_autostart():
+    p = os.path.expandvars(r"%AppData%\Microsoft\Windows\Start Menu\Programs\Startup\Zofia.lnk")
+    if os.path.exists(p):
+        os.remove(p)
+
+
+def jest_autostart():
+    return os.path.exists(os.path.expandvars(r"%AppData%\Microsoft\Windows\Start Menu\Programs\Startup\Zofia.lnk"))
+
+
+def status(t):
+    if UI:
+        try:
+            UI.status(t)
+        except Exception:
+            pass
+
+
+def petla(cfg, stop):
+    """Główna pętla asystenta (używana przez konsolę i przez okno)."""
+    pobierz_model()
+    ha, pc = HA(cfg), Komputer(cfg)
+    ha._ws().close()
+    log("Połączono z Home Assistantem:", cfg["ha_url"])
+    ucho = Ucho(cfg, stop)
+    log("Zofia %s nasłuchuje. Powiedz: %s" % (WERSJA, " / ".join(cfg["slowa_budzace"])))
+    rozmowa = False
+    try:
+        while not stop.is_set():
+            try:
+                if not rozmowa:
+                    status("Nasłuchuję – powiedz „Zofia”")
+                    ucho.czekaj_na_slowo()
+                status("Słucham…")
+                if cfg.get("dzwiek"):
+                    pik(True)
+                audio = ucho.nagraj(czekaj_start=5.0 if rozmowa else 4.0)
+                if not audio:
+                    rozmowa = False
+                    continue
+                status("Myślę…")
+                tekst = ha.stt(audio)
+                if not tekst:
+                    rozmowa = False
+                    pik(False)
+                    continue
+                status("Mówię…")
+                rozmowa = obsluz(tekst, ha, pc, cfg) and cfg.get("rozmowa", True)
+            except Stop:
+                break
+            except Exception as e:
+                log("Błąd:", e)
+                rozmowa = False
+                time.sleep(2)
+    finally:
+        ucho.zamknij()
+        status("Zatrzymana")
 
 
 def main():
@@ -563,48 +695,15 @@ def main():
         return setup()
     cfg = wczytaj_cfg()
     if not cfg.get("token"):
-        print("Brak tokenu – uruchom: python zofia.py --setup")
+        print("Brak tokenu – uruchom: python zofia.py --setup  (albo program z oknem: zofia_gui.py)")
         return
-    pobierz_model()
-    ha, pc = HA(cfg), Komputer(cfg)
     try:
-        ha._ws().close()
-        log("Połączono z Home Assistantem:", cfg["ha_url"])
+        petla(cfg, threading.Event())
+    except KeyboardInterrupt:
+        pass
     except Exception as e:
-        log("NIE MOGĘ połączyć się z Home Assistantem (%s): %s" % (cfg["ha_url"], e))
-        log("Sprawdź adres i token w config.json (albo uruchom: python zofia.py --setup).")
+        log("NIE MOGĘ wystartować:", e)
         input("Enter, żeby zamknąć…")
-        return
-    try:
-        import sounddevice as sd
-        log("Mikrofon:", sd.query_devices(kind="input")["name"])
-    except Exception as e:
-        log("Problem z mikrofonem:", e)
-    ucho = Ucho(cfg)
-    log("Zofia %s nasłuchuje. Powiedz: %s" % (WERSJA, " / ".join(cfg["slowa_budzace"])))
-    rozmowa = False
-    while True:
-        try:
-            if not rozmowa:
-                ucho.czekaj_na_slowo()
-            if cfg.get("dzwiek"):
-                pik(True)
-            audio = ucho.nagraj(czekaj_start=5.0 if rozmowa else 4.0)
-            if not audio:
-                rozmowa = False
-                continue
-            tekst = ha.stt(audio)
-            if not tekst:
-                rozmowa = False
-                pik(False)
-                continue
-            rozmowa = obsluz(tekst, ha, pc, cfg) and cfg.get("rozmowa", True)
-        except KeyboardInterrupt:
-            break
-        except Exception as e:
-            log("Błąd:", e)
-            rozmowa = False
-            time.sleep(2)
 
 
 if __name__ == "__main__":
