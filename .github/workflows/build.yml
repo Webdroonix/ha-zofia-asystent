@@ -1,0 +1,39 @@
+name: Zbuduj Zofia.exe
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Biblioteki
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller -r requirements.txt
+      - name: PyInstaller
+        run: >
+          pyinstaller --noconfirm --onefile --windowed --name Zofia --icon zofia.ico
+          --add-data "zofia.ico;." --collect-all vosk --collect-all _sounddevice_data --collect-submodules websockets
+          zofia_gui.py
+      - name: Test uruchomienia modułów
+        run: python -c "import zofia, zofia_gui; print('ok', zofia.WERSJA)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Zofia-exe
+          path: dist/Zofia.exe
+      - name: Wydanie
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Zofia.exe
+          body: |
+            **Zofia.exe** – pobierz i uruchom (Windows 10/11, bez instalowania Pythona).
+            Przy pierwszym uruchomieniu wpisz adres Home Assistanta i token, wybierz mikrofon i kliknij „Zapisz i uruchom”.
+            Windows może pokazać ostrzeżenie SmartScreen (program bez podpisu) → „Więcej informacji” → „Uruchom mimo to”.
