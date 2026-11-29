@@ -34,7 +34,7 @@ import webbrowser
 import zipfile
 from collections import deque
 
-WERSJA = "0.2.2-beta"
+WERSJA = "0.2.3-beta"
 KATALOG = (os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Zofia") if getattr(sys, "frozen", False)
            else os.path.dirname(os.path.abspath(__file__)))
 os.makedirs(KATALOG, exist_ok=True)
@@ -54,6 +54,7 @@ DOMYSLNE = {
     "dzwiek": True,
     "rozmowa": True,               # po pytaniu Zofii słucha odpowiedzi bez słowa budzącego
     "claude_cli": True,            # „zapytaj Claude …” → polecenie `claude -p` (Claude Code)
+    "persona": "Jesteś Zofią – asystentką głosową na komputerze Krzysztofa. Mów o sobie w rodzaju żeńskim (np. włączyłam, zrobiłam), krótko i naturalnie, bez list.",
     "mikrofon": None,              # nazwa urządzenia wejściowego (None = domyślny Windows)
     "prog_glosu": 2.6,             # ile razy głośniej niż szum = mowa
     "aplikacje": {                 # własne skróty: nazwa mówiona → polecenie / ścieżka
@@ -160,7 +161,7 @@ class HA:
             handler = None
             tekst = ""
             while True:
-                m = json.loads(ws.recv(timeout=30))
+                m = json.loads(ws.recv(timeout=60))
                 if m.get("type") == "result" and not m.get("success"):
                     raise RuntimeError(m.get("error"))
                 if m.get("type") != "event":
@@ -186,6 +187,8 @@ class HA:
         """Tekst → odpowiedź asystenta (Claude/HA) + adres nagrania głosu."""
         if time.time() - self.conv_czas > 300:
             self.conv_id = None
+        if not self.conv_id and self.cfg.get("persona"):
+            tekst = "[" + self.cfg["persona"] + "] " + tekst
         msg = {"id": 1, "type": "assist_pipeline/run", "start_stage": "intent", "end_stage": "tts",
                "input": {"text": tekst}, "pipeline": self.cfg["pipeline"]}
         if self.conv_id:
@@ -202,7 +205,7 @@ class HA:
         try:
             ws.send(json.dumps(msg))
             while True:
-                m = json.loads(ws.recv(timeout=90))
+                m = json.loads(ws.recv(timeout=120))
                 if m.get("type") == "result" and not m.get("success"):
                     raise RuntimeError(m.get("error"))
                 if m.get("type") != "event":
@@ -347,6 +350,7 @@ class Komputer:
         m = re.match(r"^(otworz|uruchom|wlacz|odpal|odpalaj)\s+(.+)$", n)
         if m and not re.search(r"\b(swiatl|lamp|tryb|telewizor|radio|odkurzacz|grazyn|piec|ogrzewan)", n):
             cel = t.split(None, 1)[1]
+            cel = re.sub(r"(?i)^(mi\s+)?(aplikacj[eęai]|apk[eęa]|program(u)?|gr[eęy]|stron[eęy] internetow[aą])\s+", "", cel).strip()
             cel_n = bez_ogonkow(cel)
             mm = re.match(r"^(youtube|yt)\s*(.*)$", cel_n)
             if mm:
@@ -526,6 +530,13 @@ class Ucho:
             except Exception:
                 pass
 
+    def lokalnie(self, audio):
+        """Zapasowe rozpoznanie mowy (Vosk, offline), gdy STT w HA zawiedzie."""
+        from vosk import KaldiRecognizer
+        r = KaldiRecognizer(self.model, RATE)
+        r.AcceptWaveform(audio)
+        return json.loads(r.FinalResult()).get("text", "").strip()
+
     def zamknij(self):
         try:
             self.stream.stop()
@@ -552,6 +563,9 @@ class Ucho:
         probki = [self._rms(self._get()) for _ in range(15)]
         szum = sorted(probki)[len(probki) // 2]
         log("Poziom szumu: %d" % szum)
+        if szum > 700:
+            log("Głośno w tle (albo ktoś mówił przy starcie) – biorę niższy próg.")
+            szum = 450
         return max(150, szum)
 
     def wyczysc(self):
@@ -738,14 +752,22 @@ def petla(cfg, stop):
                     continue
                 status("Myślę…")
                 log("Nagrano %.1f s, rozpoznaję…" % (len(audio) / 2 / RATE))
-                tekst = utnij_imie(ha.stt(audio), cfg) if not rozmowa else ha.stt(audio)
+                surowy = ha.stt(audio)
+                if not surowy:
+                    log("Ponawiam rozpoznawanie (serwer mowy bywa przeciążony)…")
+                    surowy = ha.stt(audio)
+                if not surowy:
+                    surowy = ucho.lokalnie(audio)
+                    if surowy:
+                        log("Rozpoznałam lokalnie (zapas):", surowy)
+                tekst = utnij_imie(surowy, cfg) if not rozmowa else surowy
                 if not tekst and not rozmowa:
                     # było samo „Zofia” – teraz czekamy na polecenie
                     status("Słucham…")
                     if cfg.get("dzwiek"):
                         pik(True)
                     audio = ucho.nagraj(czekaj_start=5.0)
-                    tekst = ha.stt(audio) if audio else ""
+                    tekst = (ha.stt(audio) or ucho.lokalnie(audio)) if audio else ""
                 if not tekst:
                     log("Nic nie zrozumiałam.")
                     rozmowa = False
