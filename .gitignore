@@ -1,0 +1,5 @@
+config.json
+zofia.log
+vosk-model-*/
+model.zip
+__pycache__/

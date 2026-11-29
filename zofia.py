@@ -1,0 +1,591 @@
+# -*- coding: utf-8 -*-
+"""
+Zofia – asystent głosowy na komputer z Windowsem (beta)
+https://github.com/Webdroonix/ha-zofia-asystent  (MIT)
+
+Powiedz „Zofia” (albo „hej Zofia”), poczekaj na dźwięk i wydaj polecenie:
+  • komputer:  „otwórz Spotify”, „zamknij Chrome”, „głośniej”, „wycisz”, „pauza”, „następna piosenka”,
+               „wyszukaj w Google przepis na pierogi”, „otwórz YouTube lofi”, „zablokuj komputer”,
+               „wyłącz komputer za 30 minut”, „zrób zrzut ekranu”, „napisz dzień dobry”, „pokaż pulpit”
+  • dom (HA):  „zapal światło w pokoju”, „ile jest stopni na dworze”, „włącz tryb nauki”
+  • Claude:    każde inne pytanie trafia do asystenta Home Assistanta (Claude przez OmniRoute);
+               „zapytaj Claude …” – jeśli na komputerze jest zainstalowany Claude Code (polecenie `claude`)
+
+Słowo budzące rozpoznaje lokalnie Vosk (polski model, offline). Mowę na tekst, odpowiedzi i głos
+(Zofia) robi Home Assistant (Assist pipeline). Token HA zostaje tylko w pliku config.json na tym komputerze.
+"""
+import ctypes
+import difflib
+import glob
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+import urllib.parse
+import urllib.request
+import webbrowser
+import zipfile
+
+WERSJA = "0.1.0-beta"
+KATALOG = os.path.dirname(os.path.abspath(__file__))
+PLIK_CFG = os.path.join(KATALOG, "config.json")
+PLIK_LOG = os.path.join(KATALOG, "zofia.log")
+MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-pl-0.22.zip"
+MODEL_DIR = os.path.join(KATALOG, "vosk-model-small-pl-0.22")
+RATE = 16000
+
+DOMYSLNE = {
+    "ha_url": "http://192.168.1.25:8123",
+    "token": "",
+    "pipeline": "01m8mgxz8yefw7e3yhhhhawcak",
+    "slowa_budzace": ["zofia", "hej zofia", "zosia"],
+    "czulosc_ciszy": 1.0,          # sekundy ciszy kończące polecenie
+    "max_polecenie": 9,            # maks. długość polecenia w sekundach
+    "dzwiek": True,
+    "rozmowa": True,               # po pytaniu Zofii słucha odpowiedzi bez słowa budzącego
+    "claude_cli": True,            # „zapytaj Claude …” → polecenie `claude -p` (Claude Code)
+    "aplikacje": {                 # własne skróty: nazwa mówiona → polecenie / ścieżka
+        "przeglądarka": "start chrome",
+        "przeglądarkę": "start chrome",
+        "notatnik": "notepad",
+        "kalkulator": "calc",
+        "pliki": "explorer",
+        "eksplorator": "explorer",
+        "menedżer zadań": "taskmgr",
+        "ustawienia": "start ms-settings:",
+        "terminal": "wt",
+        "paint": "mspaint",
+    },
+}
+
+
+# ------------------------------------------------------------------ pomocnicze
+def log(*a):
+    t = time.strftime("%H:%M:%S") + " " + " ".join(str(x) for x in a)
+    try:
+        print(t, flush=True)
+    except Exception:
+        pass
+    try:
+        with open(PLIK_LOG, "a", encoding="utf-8") as f:
+            f.write(t + "\n")
+    except Exception:
+        pass
+
+
+def bez_ogonkow(s):
+    s = s.lower().replace("ł", "l")
+    return "".join(c for c in unicodedata.normalize("NFD", s) if unicodedata.category(c) != "Mn")
+
+
+def wczytaj_cfg():
+    cfg = dict(DOMYSLNE)
+    if os.path.exists(PLIK_CFG):
+        with open(PLIK_CFG, encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    return cfg
+
+
+def zapisz_cfg(cfg):
+    with open(PLIK_CFG, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+
+
+# ------------------------------------------------------------------ dźwięk (bez dodatkowych bibliotek)
+def odtworz(plik):
+    """MP3/WAV przez Windows MCI – czeka do końca."""
+    mci = ctypes.windll.winmm.mciSendStringW
+    alias = "zofia%d" % int(time.time() * 1000)
+    mci('open "%s" type mpegvideo alias %s' % (plik, alias), None, 0, 0)
+    mci("play %s wait" % alias, None, 0, 0)
+    mci("close %s" % alias, None, 0, 0)
+
+
+def pik(wysoki=True):
+    try:
+        import winsound
+        winsound.Beep(880 if wysoki else 520, 90)
+        if wysoki:
+            winsound.Beep(1175, 70)
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------------ Home Assistant (Assist pipeline)
+class HA:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.url = cfg["ha_url"].rstrip("/")
+        self.conv_id = None
+        self.conv_czas = 0
+
+    def _ws(self):
+        from websockets.sync.client import connect
+        ws_url = self.url.replace("http", "ws", 1) + "/api/websocket"
+        ws = connect(ws_url, max_size=None, open_timeout=10)
+        json.loads(ws.recv())
+        ws.send(json.dumps({"type": "auth", "access_token": self.cfg["token"]}))
+        r = json.loads(ws.recv())
+        if r.get("type") != "auth_ok":
+            raise RuntimeError("Zły token Home Assistanta – popraw config.json")
+        return ws
+
+    def stt(self, audio_bytes):
+        """Mowa → tekst (STT z pipeline'u HA)."""
+        ws = self._ws()
+        try:
+            ws.send(json.dumps({"id": 1, "type": "assist_pipeline/run", "start_stage": "stt", "end_stage": "stt",
+                                "input": {"sample_rate": RATE}, "pipeline": self.cfg["pipeline"]}))
+            handler = None
+            tekst = ""
+            while True:
+                m = json.loads(ws.recv(timeout=30))
+                if m.get("type") == "result" and not m.get("success"):
+                    raise RuntimeError(m.get("error"))
+                if m.get("type") != "event":
+                    continue
+                e = m["event"]
+                if e["type"] == "run-start":
+                    handler = e["data"]["runner_data"]["stt_binary_handler_id"]
+                    for i in range(0, len(audio_bytes), 4096):
+                        ws.send(bytes([handler]) + audio_bytes[i:i + 4096])
+                    ws.send(bytes([handler]))
+                elif e["type"] == "stt-end":
+                    tekst = (e["data"].get("stt_output") or {}).get("text", "")
+                elif e["type"] == "error":
+                    log("STT błąd:", e["data"])
+                    break
+                elif e["type"] == "run-end":
+                    break
+            return tekst.strip()
+        finally:
+            ws.close()
+
+    def zapytaj(self, tekst):
+        """Tekst → odpowiedź asystenta (Claude/HA) + adres nagrania głosu."""
+        if time.time() - self.conv_czas > 300:
+            self.conv_id = None
+        msg = {"id": 1, "type": "assist_pipeline/run", "start_stage": "intent", "end_stage": "tts",
+               "input": {"text": tekst}, "pipeline": self.cfg["pipeline"]}
+        if self.conv_id:
+            msg["conversation_id"] = self.conv_id
+        return self._run(msg)
+
+    def powiedz_tekst(self, tekst):
+        return self._run({"id": 1, "type": "assist_pipeline/run", "start_stage": "tts", "end_stage": "tts",
+                          "input": {"text": tekst}, "pipeline": self.cfg["pipeline"]})
+
+    def _run(self, msg):
+        ws = self._ws()
+        odp, url, pytanie = "", None, False
+        try:
+            ws.send(json.dumps(msg))
+            while True:
+                m = json.loads(ws.recv(timeout=90))
+                if m.get("type") == "result" and not m.get("success"):
+                    raise RuntimeError(m.get("error"))
+                if m.get("type") != "event":
+                    continue
+                e = m["event"]
+                d = e.get("data") or {}
+                if e["type"] == "intent-end":
+                    io = d.get("intent_output") or {}
+                    odp = (((io.get("response") or {}).get("speech") or {}).get("plain") or {}).get("speech", "")
+                    pytanie = bool(io.get("continue_conversation"))
+                    if io.get("conversation_id"):
+                        self.conv_id, self.conv_czas = io["conversation_id"], time.time()
+                elif e["type"] == "tts-end":
+                    url = (d.get("tts_output") or {}).get("url")
+                elif e["type"] == "error":
+                    log("HA błąd:", d)
+                    break
+                elif e["type"] == "run-end":
+                    break
+        finally:
+            ws.close()
+        return odp, url, pytanie
+
+    def graj(self, url):
+        if not url:
+            return
+        if url.startswith("/"):
+            url = self.url + url
+        plik = os.path.join(tempfile.gettempdir(), "zofia_odp" + (".wav" if url.endswith(".wav") else ".mp3"))
+        req = urllib.request.Request(url, headers={"Authorization": "Bearer " + self.cfg["token"]})
+        with urllib.request.urlopen(req, timeout=30) as r, open(plik, "wb") as f:
+            f.write(r.read())
+        odtworz(plik)
+
+
+# ------------------------------------------------------------------ sterowanie komputerem
+VK = {"vol_up": 0xAF, "vol_down": 0xAE, "mute": 0xAD, "next": 0xB0, "prev": 0xB1, "play": 0xB3, "lwin": 0x5B, "d": 0x44,
+      "snapshot": 0x2C}
+
+
+def klawisz(*kody):
+    u = ctypes.windll.user32
+    for k in kody:
+        u.keybd_event(k, 0, 0, 0)
+    for k in reversed(kody):
+        u.keybd_event(k, 0, 2, 0)
+
+
+def pisz(tekst):
+    """Wpisuje tekst w aktywnym oknie (Unicode, polskie znaki działają)."""
+    u = ctypes.windll.user32
+
+    class KI(ctypes.Structure):
+        _fields_ = [("wVk", ctypes.c_ushort), ("wScan", ctypes.c_ushort), ("dwFlags", ctypes.c_ulong),
+                    ("time", ctypes.c_ulong), ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong))]
+
+    class INP(ctypes.Structure):
+        class _U(ctypes.Union):
+            _fields_ = [("ki", KI), ("pad", ctypes.c_byte * 32)]
+        _anonymous_ = ("u",)
+        _fields_ = [("type", ctypes.c_ulong), ("u", _U)]
+
+    for ch in tekst:
+        for flag in (0x0004, 0x0004 | 0x0002):
+            i = INP(type=1)
+            i.ki = KI(0, ord(ch), flag, 0, None)
+            u.SendInput(1, ctypes.byref(i), ctypes.sizeof(INP))
+
+
+def skroty_menu_start():
+    sc = {}
+    for baza in (os.path.expandvars(r"%ProgramData%\Microsoft\Windows\Start Menu\Programs"),
+                 os.path.expandvars(r"%AppData%\Microsoft\Windows\Start Menu\Programs")):
+        for p in glob.glob(os.path.join(baza, "**", "*.lnk"), recursive=True):
+            n = os.path.splitext(os.path.basename(p))[0]
+            if "uninstall" in n.lower() or "odinstaluj" in n.lower():
+                continue
+            sc[bez_ogonkow(n)] = p
+    return sc
+
+
+class Komputer:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.skroty = skroty_menu_start()
+
+    def _znajdz_aplikacje(self, nazwa):
+        n = bez_ogonkow(nazwa).strip(" .")
+        for k, v in self.cfg.get("aplikacje", {}).items():
+            if bez_ogonkow(k) == n:
+                return ("cmd", v, k)
+        if n in self.skroty:
+            return ("lnk", self.skroty[n], nazwa)
+        for k, p in self.skroty.items():                                   # „spotify” ⊂ „spotify music”
+            if n and (k.startswith(n) or n in k.split()):
+                return ("lnk", p, os.path.splitext(os.path.basename(p))[0])
+        best = difflib.get_close_matches(n, list(self.skroty), n=1, cutoff=0.72)
+        if best:
+            p = self.skroty[best[0]]
+            return ("lnk", p, os.path.splitext(os.path.basename(p))[0])
+        return None
+
+    def wykonaj(self, tekst):
+        """Zwraca (zdanie do powiedzenia) albo None, gdy to nie polecenie dla komputera."""
+        t = tekst.strip().rstrip(".!?")
+        n = bez_ogonkow(t)
+
+        m = re.match(r"^(otworz|uruchom|wlacz|odpal|odpalaj)\s+(.+)$", n)
+        if m and not re.search(r"\b(swiatl|lamp|tryb|telewizor|radio|odkurzacz|grazyn|piec|ogrzewan)", n):
+            cel = t.split(None, 1)[1]
+            cel_n = bez_ogonkow(cel)
+            mm = re.match(r"^(youtube|yt)\s*(.*)$", cel_n)
+            if mm:
+                q = cel.split(None, 1)[1] if mm.group(2) else ""
+                webbrowser.open("https://www.youtube.com/" + ("results?search_query=" + urllib.parse.quote(q) if q else ""))
+                return "Otwieram YouTube" + (", szukam: " + q if q else "") + "."
+            mm = re.match(r"^strone?\s+(.+)$", cel_n)
+            if mm or re.match(r"^[a-z0-9\-]+(\s*kropka\s*|\.)(pl|com|eu|org|net|io|dev)$", cel_n):
+                adres = (mm.group(1) if mm else cel_n).replace(" kropka ", ".").replace("kropka", ".").replace(" ", "")
+                webbrowser.open("https://" + adres)
+                return "Otwieram " + adres + "."
+            app = self._znajdz_aplikacje(cel)
+            if app:
+                rodzaj, sciezka, nazwa = app
+                if rodzaj == "lnk":
+                    os.startfile(sciezka)
+                else:
+                    subprocess.Popen(sciezka, shell=True)
+                return "Otwieram " + nazwa + "."
+            return None   # nie znam takiej aplikacji – niech spróbuje HA / Claude
+
+        m = re.match(r"^(zamknij|wylacz)\s+(.+)$", n)
+        if m and not re.search(r"\b(komputer|kompa|swiatl|lamp|tryb|telewizor|radio|odkurzacz|grazyn|piec|dzwiek|muzyk|glos)", n):
+            nazwa = m.group(2).strip()
+            proc = {"chrome": "chrome.exe", "przegladarke": "chrome.exe", "spotify": "Spotify.exe", "discord": "Discord.exe",
+                    "steam": "steam.exe", "notatnik": "notepad.exe", "edge": "msedge.exe", "firefox": "firefox.exe",
+                    "teams": "ms-teams.exe", "word": "WINWORD.EXE", "excel": "EXCEL.EXE"}.get(nazwa)
+            if not proc:
+                lista = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True, text=True, errors="ignore").stdout
+                nazwy = sorted({l.split('","')[0].strip('"') for l in lista.splitlines() if l})
+                trafione = [p for p in nazwy if bez_ogonkow(p).startswith(nazwa.replace(" ", ""))]
+                proc = trafione[0] if trafione else None
+            if proc:
+                subprocess.run(["taskkill", "/IM", proc], capture_output=True)
+                return "Zamykam " + nazwa + "."
+            return None
+
+        if re.search(r"\b(glosniej|podglos)", n):
+            for _ in range(5):
+                klawisz(VK["vol_up"])
+            return ""
+        if re.search(r"\b(ciszej|przycisz)", n):
+            for _ in range(5):
+                klawisz(VK["vol_down"])
+            return ""
+        m = re.search(r"glosnosc\w*\s+(na\s+)?(\d{1,3})", n)
+        if m:
+            cel = max(0, min(100, int(m.group(2))))
+            for _ in range(50):
+                klawisz(VK["vol_down"])
+            for _ in range(cel // 2):
+                klawisz(VK["vol_up"])
+            return "Głośność %d procent." % cel
+        if re.fullmatch(r"(wycisz|wycisz komputer|wylacz dzwiek|wlacz dzwiek)", n):
+            klawisz(VK["mute"])
+            return ""
+        if re.fullmatch(r"(pauza|zatrzymaj|stop|wznow|graj dalej|pusc dalej)( muzyke)?", n):
+            klawisz(VK["play"])
+            return ""
+        if re.search(r"\b(nastepn\w+|dalej)\b.*\b(piosenk|utwor|kawalek)|^nastepn\w*$|^dalej$", n):
+            klawisz(VK["next"])
+            return ""
+        if re.search(r"\b(poprzedni\w*)\b", n):
+            klawisz(VK["prev"])
+            return ""
+
+        m = re.match(r"^(wyszukaj|znajdz|poszukaj|wygoogluj)( w google| w internecie)?\s+(.+)$", n)
+        if m:
+            q = t.split(None, 1)[1]
+            q = re.sub(r"(?i)^(w google|w internecie)\s+", "", q)
+            webbrowser.open("https://www.google.com/search?q=" + urllib.parse.quote(q))
+            return "Szukam: " + q + "."
+
+        if re.search(r"zablokuj (komputer|ekran|kompa)", n):
+            ctypes.windll.user32.LockWorkStation()
+            return "Blokuję komputer."
+        if re.search(r"pokaz pulpit", n):
+            klawisz(VK["lwin"], VK["d"])
+            return ""
+        if re.search(r"zrzut ekranu|screen", n):
+            klawisz(VK["lwin"], VK["snapshot"])
+            return "Zrobione, zrzut jest w folderze Obrazy, Zrzuty ekranu."
+        m = re.match(r"^(napisz|wpisz|podyktuj)\s+(.+)$", n)
+        if m:
+            pisz(t.split(None, 1)[1])
+            return ""
+        m = re.search(r"(wylacz|zamknij) (komputer|kompa)( za (\d+) minut\w*)?", n)
+        if m:
+            minuty = int(m.group(4)) if m.group(4) else 1
+            subprocess.run(["shutdown", "/s", "/t", str(minuty * 60)])
+            return "Wyłączę komputer za %d minut%s. Powiedz: anuluj wyłączanie, jeśli zmienisz zdanie." % (minuty, "ę" if minuty == 1 else "")
+        if re.search(r"(anuluj|przerwij) (wylaczanie|wylaczenie|restart)", n):
+            subprocess.run(["shutdown", "/a"])
+            return "Anulowane."
+        if re.search(r"(zrestartuj|uruchom ponownie) (komputer|kompa)", n):
+            subprocess.run(["shutdown", "/r", "/t", "60"])
+            return "Restart za minutę."
+        if re.search(r"(uspij|uśpij) (komputer|kompa)", n):
+            subprocess.Popen("rundll32.exe powrprof.dll,SetSuspendState 0,1,0", shell=True)
+            return "Usypiam komputer."
+        return None
+
+
+def zapytaj_claude_cli(pytanie):
+    exe = shutil.which("claude")
+    if not exe:
+        return None
+    prompt = "Odpowiedz po polsku, krótko (najwyżej trzy zdania, bez list i bez kodu), bo odpowiedź zostanie przeczytana na głos: " + pytanie
+    try:
+        r = subprocess.run([exe, "-p", prompt], capture_output=True, text=True, timeout=120, encoding="utf-8", errors="ignore")
+        return (r.stdout or "").strip()[:800] or None
+    except Exception as e:
+        log("claude CLI:", e)
+        return None
+
+
+# ------------------------------------------------------------------ nasłuch
+class Ucho:
+    def __init__(self, cfg):
+        import sounddevice as sd
+        from vosk import KaldiRecognizer, Model, SetLogLevel
+        SetLogLevel(-1)
+        self.cfg = cfg
+        self.q = queue.Queue()
+        self.model = Model(MODEL_DIR)
+        slowa = sorted({bez_ogonkow(w) for w in cfg["slowa_budzace"]} | {w for w in cfg["slowa_budzace"]})
+        self.slowa = [bez_ogonkow(w) for w in cfg["slowa_budzace"]]
+        self.rec = KaldiRecognizer(self.model, RATE, json.dumps(slowa + ["[unk]"], ensure_ascii=False))
+        self.stream = sd.RawInputStream(samplerate=RATE, blocksize=1600, dtype="int16", channels=1,
+                                        callback=lambda d, f, t, s: self.q.put(bytes(d)))
+        self.stream.start()
+        self.szum = self._kalibruj()
+
+    @staticmethod
+    def _rms(b):
+        import array
+        a = array.array("h", b)
+        return (sum(x * x for x in a) / max(1, len(a))) ** 0.5
+
+    def _kalibruj(self):
+        probki = [self._rms(self.q.get()) for _ in range(15)]
+        szum = sorted(probki)[len(probki) // 2]
+        log("Poziom szumu: %d" % szum)
+        return max(150, szum)
+
+    def wyczysc(self):
+        while not self.q.empty():
+            self.q.get_nowait()
+
+    def czekaj_na_slowo(self):
+        self.wyczysc()
+        self.rec.Reset()
+        while True:
+            d = self.q.get()
+            if self.rec.AcceptWaveform(d):
+                txt = bez_ogonkow(json.loads(self.rec.Result()).get("text", ""))
+            else:
+                txt = bez_ogonkow(json.loads(self.rec.PartialResult()).get("partial", ""))
+            if txt and any(w in txt for w in self.slowa):
+                self.rec.Reset()
+                return
+
+    def nagraj(self, czekaj_start=4.0):
+        """Nagrywa polecenie do chwili ciszy. Zwraca bajty PCM 16 kHz albo b''."""
+        self.wyczysc()
+        audio, mowi, cisza, start = bytearray(), False, 0.0, time.time()
+        prog = self.szum * 2.6
+        while True:
+            d = self.q.get()
+            audio += d
+            glos = self._rms(d) > prog
+            dt = len(d) / 2 / RATE
+            if glos:
+                mowi, cisza = True, 0.0
+            elif mowi:
+                cisza += dt
+            if mowi and cisza >= self.cfg["czulosc_ciszy"]:
+                break
+            if not mowi and time.time() - start > czekaj_start:
+                return b""
+            if time.time() - start > self.cfg["max_polecenie"]:
+                break
+        return bytes(audio)
+
+
+# ------------------------------------------------------------------ główna pętla
+def obsluz(tekst, ha, pc, cfg):
+    log("Ty:", tekst)
+    n = bez_ogonkow(tekst)
+    if cfg.get("claude_cli") and re.match(r"^(zapytaj )?(claude|klaudiusz|klod)\w*[ ,]", n):
+        pytanie = re.sub(r"(?i)^(zapytaj\s+)?\S+[\s,]+", "", tekst)
+        odp = zapytaj_claude_cli(pytanie)
+        if odp:
+            log("Claude:", odp)
+            _, url, _ = ha.powiedz_tekst(odp)
+            ha.graj(url)
+            return False
+    try:
+        zdanie = pc.wykonaj(tekst)
+    except Exception as e:
+        log("Komputer – błąd:", e)
+        zdanie = None
+    if zdanie is not None:
+        if zdanie:
+            _, url, _ = ha.powiedz_tekst(zdanie)
+            ha.graj(url)
+        else:
+            pik(False)
+        return False
+    odp, url, pytanie = ha.zapytaj(tekst)
+    log("Zofia:", odp)
+    ha.graj(url)
+    return pytanie or odp.strip().endswith("?")
+
+
+def setup():
+    cfg = wczytaj_cfg()
+    print("=== Zofia – konfiguracja ===")
+    adres = input("Adres Home Assistanta [%s]: " % cfg["ha_url"]).strip()
+    if adres:
+        cfg["ha_url"] = adres
+    print("Token: w HA kliknij swój profil (lewy dół) → Bezpieczeństwo → Tokeny długoterminowe → Utwórz (nazwa: Zofia).")
+    tok = input("Wklej token (zostanie tylko w config.json na tym komputerze): ").strip()
+    if tok:
+        cfg["token"] = tok
+    zapisz_cfg(cfg)
+    pobierz_model()
+    if input("Uruchamiać Zofię razem z Windowsem? [T/n]: ").strip().lower() not in ("n", "nie"):
+        autostart()
+    print("Gotowe. Uruchom Zofia.bat i powiedz: Zofia!")
+
+
+def pobierz_model():
+    if os.path.isdir(MODEL_DIR):
+        return
+    log("Pobieram polski model rozpoznawania mowy (ok. 50 MB)…")
+    zipp = os.path.join(KATALOG, "model.zip")
+    urllib.request.urlretrieve(MODEL_URL, zipp)
+    with zipfile.ZipFile(zipp) as z:
+        z.extractall(KATALOG)
+    os.remove(zipp)
+
+
+def autostart():
+    startup = os.path.expandvars(r"%AppData%\Microsoft\Windows\Start Menu\Programs\Startup\Zofia.lnk")
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    ps = ('$s=(New-Object -ComObject WScript.Shell).CreateShortcut("%s");$s.TargetPath="%s";'
+          '$s.Arguments=\'"%s"\';$s.WorkingDirectory="%s";$s.Save()') % (startup, pyw, os.path.abspath(__file__), KATALOG)
+    subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True)
+    log("Dodano do autostartu:", startup)
+
+
+def main():
+    if "--setup" in sys.argv:
+        return setup()
+    cfg = wczytaj_cfg()
+    if not cfg.get("token"):
+        print("Brak tokenu – uruchom: python zofia.py --setup")
+        return
+    pobierz_model()
+    ha, pc = HA(cfg), Komputer(cfg)
+    ucho = Ucho(cfg)
+    log("Zofia %s nasłuchuje. Powiedz: %s" % (WERSJA, " / ".join(cfg["slowa_budzace"])))
+    rozmowa = False
+    while True:
+        try:
+            if not rozmowa:
+                ucho.czekaj_na_slowo()
+            if cfg.get("dzwiek"):
+                pik(True)
+            audio = ucho.nagraj(czekaj_start=5.0 if rozmowa else 4.0)
+            if not audio:
+                rozmowa = False
+                continue
+            tekst = ha.stt(audio)
+            if not tekst:
+                rozmowa = False
+                pik(False)
+                continue
+            rozmowa = obsluz(tekst, ha, pc, cfg) and cfg.get("rozmowa", True)
+        except KeyboardInterrupt:
+            break
+        except Exception as e:
+            log("Błąd:", e)
+            rozmowa = False
+            time.sleep(2)
+
+
+if __name__ == "__main__":
+    main()
