@@ -33,7 +33,7 @@ import urllib.request
 import webbrowser
 import zipfile
 
-WERSJA = "0.1.0-beta"
+WERSJA = "0.1.1-beta"
 KATALOG = os.path.dirname(os.path.abspath(__file__))
 PLIK_CFG = os.path.join(KATALOG, "config.json")
 PLIK_LOG = os.path.join(KATALOG, "zofia.log")
@@ -424,9 +424,10 @@ class Ucho:
         self.cfg = cfg
         self.q = queue.Queue()
         self.model = Model(MODEL_DIR)
-        slowa = sorted({bez_ogonkow(w) for w in cfg["slowa_budzace"]} | {w for w in cfg["slowa_budzace"]})
-        self.slowa = [bez_ogonkow(w) for w in cfg["slowa_budzace"]]
-        self.rec = KaldiRecognizer(self.model, RATE, json.dumps(slowa + ["[unk]"], ensure_ascii=False))
+        # bez ograniczonej gramatyki – imię „Zofia” może nie być w słowniku małego modelu,
+        # więc rozpoznajemy swobodnie i szukamy podobnych słów (zofia, zosia, sofia, zofii…)
+        self.slowa = [bez_ogonkow(w) for w in cfg["slowa_budzace"]] + ["zofi", "zosi", "sofi", "zofja", "sophia"]
+        self.rec = KaldiRecognizer(self.model, RATE)
         self.stream = sd.RawInputStream(samplerate=RATE, blocksize=1600, dtype="int16", channels=1,
                                         callback=lambda d, f, t, s: self.q.put(bytes(d)))
         self.stream.start()
@@ -457,8 +458,14 @@ class Ucho:
                 txt = bez_ogonkow(json.loads(self.rec.Result()).get("text", ""))
             else:
                 txt = bez_ogonkow(json.loads(self.rec.PartialResult()).get("partial", ""))
+            if txt and txt != getattr(self, "_ostatni", ""):
+                self._ostatni = txt
+                print("\r  słyszę: " + txt[-70:].ljust(70), end="", flush=True)
             if txt and any(w in txt for w in self.slowa):
+                print()
+                log("Wykryto słowo budzące:", txt)
                 self.rec.Reset()
+                self._ostatni = ""
                 return
 
     def nagraj(self, czekaj_start=4.0):
@@ -560,6 +567,19 @@ def main():
         return
     pobierz_model()
     ha, pc = HA(cfg), Komputer(cfg)
+    try:
+        ha._ws().close()
+        log("Połączono z Home Assistantem:", cfg["ha_url"])
+    except Exception as e:
+        log("NIE MOGĘ połączyć się z Home Assistantem (%s): %s" % (cfg["ha_url"], e))
+        log("Sprawdź adres i token w config.json (albo uruchom: python zofia.py --setup).")
+        input("Enter, żeby zamknąć…")
+        return
+    try:
+        import sounddevice as sd
+        log("Mikrofon:", sd.query_devices(kind="input")["name"])
+    except Exception as e:
+        log("Problem z mikrofonem:", e)
     ucho = Ucho(cfg)
     log("Zofia %s nasłuchuje. Powiedz: %s" % (WERSJA, " / ".join(cfg["slowa_budzace"])))
     rozmowa = False
