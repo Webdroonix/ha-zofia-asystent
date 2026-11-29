@@ -5,5 +5,4 @@ where python >nul 2>nul || (echo Zainstaluj Pythona 3.10+ z python.org i zaznacz
 echo Instaluje biblioteki...
 python -m pip install --upgrade pip >nul
 python -m pip install -r requirements.txt || (pause & exit /b)
-python zofia.py --setup
-pause
+start "" pythonw zofia_gui.py

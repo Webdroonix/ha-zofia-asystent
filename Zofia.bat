@@ -1,5 +1,3 @@
 @echo off
-chcp 65001 >nul
 cd /d "%~dp0"
-python zofia.py
-pause
+start "" pythonw zofia_gui.py
