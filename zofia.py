@@ -34,7 +34,7 @@ import webbrowser
 import zipfile
 from collections import deque
 
-WERSJA = "0.2.1-beta"
+WERSJA = "0.2.2-beta"
 KATALOG = (os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Zofia") if getattr(sys, "frozen", False)
            else os.path.dirname(os.path.abspath(__file__)))
 os.makedirs(KATALOG, exist_ok=True)
@@ -57,8 +57,9 @@ DOMYSLNE = {
     "mikrofon": None,              # nazwa urządzenia wejściowego (None = domyślny Windows)
     "prog_glosu": 2.6,             # ile razy głośniej niż szum = mowa
     "aplikacje": {                 # własne skróty: nazwa mówiona → polecenie / ścieżka
-        "przeglądarka": "start chrome",
-        "przeglądarkę": "start chrome",
+        "przeglądarka": "__www__",
+        "przeglądarkę": "__www__",
+        "internet": "__www__",
         "notatnik": "notepad",
         "kalkulator": "calc",
         "pliki": "explorer",
@@ -287,10 +288,32 @@ def skroty_menu_start():
     return sc
 
 
+def aplikacje_start():
+    """Wszystkie aplikacje z menu Start – także ze Sklepu Microsoft (Spotify, WhatsApp…): nazwa → AppID."""
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-Command",
+                            "Get-StartApps | Select-Object Name,AppID | ConvertTo-Json -Compress"],
+                           capture_output=True, text=True, timeout=30, encoding="utf-8", errors="ignore",
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        dane = json.loads(r.stdout or "[]")
+        if isinstance(dane, dict):
+            dane = [dane]
+        return {bez_ogonkow(a["Name"]): (a["Name"], a["AppID"]) for a in dane if a.get("Name") and a.get("AppID")}
+    except Exception as e:
+        log("Lista aplikacji:", e)
+        return {}
+
+
 class Komputer:
     def __init__(self, cfg):
         self.cfg = cfg
         self.skroty = skroty_menu_start()
+        self.appki = {}
+        threading.Thread(target=self._wczytaj_appki, daemon=True).start()
+
+    def _wczytaj_appki(self):
+        self.appki = aplikacje_start()
+        log("Znam %d aplikacji z menu Start." % (len(self.appki) or len(self.skroty)))
 
     def _znajdz_aplikacje(self, nazwa):
         n = bez_ogonkow(nazwa).strip(" .")
@@ -302,10 +325,18 @@ class Komputer:
         for k, p in self.skroty.items():                                   # „spotify” ⊂ „spotify music”
             if n and (k.startswith(n) or n in k.split()):
                 return ("lnk", p, os.path.splitext(os.path.basename(p))[0])
-        best = difflib.get_close_matches(n, list(self.skroty), n=1, cutoff=0.72)
+        if n in self.appki:
+            return ("app", self.appki[n][1], self.appki[n][0])
+        for k, (nazwa, appid) in self.appki.items():
+            if n and (k.startswith(n) or n in k.split()):
+                return ("app", appid, nazwa)
+        best = difflib.get_close_matches(n, list(self.skroty) + list(self.appki), n=1, cutoff=0.7)
         if best:
-            p = self.skroty[best[0]]
-            return ("lnk", p, os.path.splitext(os.path.basename(p))[0])
+            if best[0] in self.skroty:
+                p = self.skroty[best[0]]
+                return ("lnk", p, os.path.splitext(os.path.basename(p))[0])
+            nazwa, appid = self.appki[best[0]]
+            return ("app", appid, nazwa)
         return None
 
     def wykonaj(self, tekst):
@@ -330,12 +361,19 @@ class Komputer:
             app = self._znajdz_aplikacje(cel)
             if app:
                 rodzaj, sciezka, nazwa = app
+                log("Uruchamiam:", nazwa)
                 if rodzaj == "lnk":
                     os.startfile(sciezka)
+                elif rodzaj == "app":
+                    subprocess.Popen(["explorer.exe", "shell:AppsFolder\\" + sciezka])
+                elif sciezka == "__www__":
+                    webbrowser.open("https://www.google.com")
                 else:
                     subprocess.Popen(sciezka, shell=True)
                 return "Otwieram " + nazwa + "."
-            return None   # nie znam takiej aplikacji – niech spróbuje HA / Claude
+            if n.startswith(("otworz", "uruchom", "odpal")):
+                return "Nie znalazłam na komputerze programu " + cel + "."
+            return None   # „włącz …” bez pasującego programu – może to coś w domu
 
         m = re.match(r"^(zamknij|wylacz)\s+(.+)$", n)
         if m and not re.search(r"\b(komputer|kompa|swiatl|lamp|tryb|telewizor|radio|odkurzacz|grazyn|piec|dzwiek|muzyk|glos)", n):
