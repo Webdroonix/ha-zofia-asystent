@@ -32,8 +32,9 @@ import urllib.parse
 import urllib.request
 import webbrowser
 import zipfile
+from collections import deque
 
-WERSJA = "0.2.0-beta"
+WERSJA = "0.2.1-beta"
 KATALOG = (os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Zofia") if getattr(sys, "frozen", False)
            else os.path.dirname(os.path.abspath(__file__)))
 os.makedirs(KATALOG, exist_ok=True)
@@ -172,7 +173,7 @@ class HA:
                 elif e["type"] == "stt-end":
                     tekst = (e["data"].get("stt_output") or {}).get("text", "")
                 elif e["type"] == "error":
-                    log("STT błąd:", e["data"])
+                    log("Błąd rozpoznawania mowy w HA:", e["data"].get("message") or e["data"])
                     break
                 elif e["type"] == "run-end":
                     break
@@ -226,6 +227,7 @@ class HA:
 
     def graj(self, url):
         if not url:
+            log("Brak nagrania odpowiedzi z HA (sprawdź TTS w asystencie).")
             return
         if url.startswith("/"):
             url = self.url + url
@@ -233,7 +235,10 @@ class HA:
         req = urllib.request.Request(url, headers={"Authorization": "Bearer " + self.cfg["token"]})
         with urllib.request.urlopen(req, timeout=30) as r, open(plik, "wb") as f:
             f.write(r.read())
-        odtworz(plik)
+        try:
+            odtworz(plik)
+        except Exception as e:
+            log("Nie mogę odtworzyć odpowiedzi:", e)
 
 
 # ------------------------------------------------------------------ sterowanie komputerem
@@ -456,6 +461,7 @@ class Ucho:
         self.cfg = cfg
         self.stop = stop or threading.Event()
         self.q = queue.Queue()
+        self.bufor = deque(maxlen=30)        # ostatnie ~3 s dźwięku (z imieniem i początkiem polecenia)
         self.model = Model(MODEL_DIR)
         # bez ograniczonej gramatyki – imię „Zofia” może nie być w słowniku małego modelu,
         # więc rozpoznajemy swobodnie i szukamy podobnych słów (zofia, zosia, sofia, zofii…)
@@ -517,9 +523,11 @@ class Ucho:
     def czekaj_na_slowo(self):
         self.wyczysc()
         self.rec.Reset()
+        self.bufor.clear()
         ostatni = ""
         while True:
             d = self._get()
+            self.bufor.append(d)
             if self.rec.AcceptWaveform(d):
                 txt = bez_ogonkow(json.loads(self.rec.Result()).get("text", ""))
             else:
@@ -537,10 +545,16 @@ class Ucho:
                 self.rec.Reset()
                 return
 
-    def nagraj(self, czekaj_start=4.0):
-        """Nagrywa polecenie do chwili ciszy. Zwraca bajty PCM 16 kHz albo b''."""
-        self.wyczysc()
-        audio, mowi, cisza, start = bytearray(), False, 0.0, time.time()
+    def nagraj(self, czekaj_start=4.0, z_bufora=False):
+        """Nagrywa polecenie do chwili ciszy. Zwraca bajty PCM 16 kHz albo b''.
+        z_bufora=True: dokleja ostatnie ~3 s (imię + początek polecenia) i od razu liczy ciszę,
+        więc „Zofia, otwórz kalkulator” jednym ciągiem też działa."""
+        if z_bufora:
+            audio, mowi = bytearray(b"".join(self.bufor)), True
+        else:
+            self.wyczysc()
+            audio, mowi = bytearray(), False
+        cisza, start = 0.0, time.time()
         prog = self.szum * float(self.cfg.get("prog_glosu", 2.6))
         while True:
             d = self._get()
@@ -554,6 +568,7 @@ class Ucho:
             if mowi and cisza >= float(self.cfg["czulosc_ciszy"]):
                 break
             if not mowi and time.time() - start > czekaj_start:
+                log("Nie usłyszałam polecenia (za cicho?) – zwiększ „Czułość na mowę” w oknie.")
                 return b""
             if time.time() - start > float(self.cfg["max_polecenie"]):
                 break
@@ -641,6 +656,15 @@ def jest_autostart():
     return os.path.exists(os.path.expandvars(r"%AppData%\Microsoft\Windows\Start Menu\Programs\Startup\Zofia.lnk"))
 
 
+def utnij_imie(tekst, cfg):
+    """„Zofia, otwórz kalkulator” → „otwórz kalkulator”."""
+    t = (tekst or "").strip()
+    log("Rozpoznano:", t or "(nic)")
+    slowa = "|".join(re.escape(w) for w in cfg["slowa_budzace"]) + r"|zofi\w*|zosi\w*|sofi\w*|zofj\w*"
+    t = re.sub(r"(?i)^\W*(hej\W+|hey\W+)?(" + slowa + r")\b[\s,.!?:;-]*", "", t).strip()
+    return t
+
+
 def status(t):
     if UI:
         try:
@@ -665,15 +689,27 @@ def petla(cfg, stop):
                     status("Nasłuchuję – powiedz „Zofia”")
                     ucho.czekaj_na_slowo()
                 status("Słucham…")
-                if cfg.get("dzwiek"):
-                    pik(True)
-                audio = ucho.nagraj(czekaj_start=5.0 if rozmowa else 4.0)
+                if rozmowa:
+                    if cfg.get("dzwiek"):
+                        pik(True)
+                    audio = ucho.nagraj(czekaj_start=5.0)
+                else:
+                    audio = ucho.nagraj(z_bufora=True)        # imię + to, co padło zaraz po nim
                 if not audio:
                     rozmowa = False
                     continue
                 status("Myślę…")
-                tekst = ha.stt(audio)
+                log("Nagrano %.1f s, rozpoznaję…" % (len(audio) / 2 / RATE))
+                tekst = utnij_imie(ha.stt(audio), cfg) if not rozmowa else ha.stt(audio)
+                if not tekst and not rozmowa:
+                    # było samo „Zofia” – teraz czekamy na polecenie
+                    status("Słucham…")
+                    if cfg.get("dzwiek"):
+                        pik(True)
+                    audio = ucho.nagraj(czekaj_start=5.0)
+                    tekst = ha.stt(audio) if audio else ""
                 if not tekst:
+                    log("Nic nie zrozumiałam.")
                     rozmowa = False
                     pik(False)
                     continue
