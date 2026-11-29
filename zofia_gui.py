@@ -20,7 +20,7 @@ class Okno:
         self.stop = None
         self.watek = None
         Z.UI = self
-        root.title("Zofia – asystent głosowy")
+        root.title("Zofia %s – asystent głosowy" % Z.WERSJA)
         root.geometry("560x720")
         root.minsize(480, 600)
         root.configure(bg=BG)
@@ -49,6 +49,7 @@ class Okno:
         top = ttk.Frame(root, padding=(18, 16, 18, 6))
         top.pack(fill="x")
         ttk.Label(top, text="🎙️  Zofia", style="Big.TLabel").pack(side="left")
+        ttk.Label(top, text=" " + Z.WERSJA, foreground=MUTED, background=BG).pack(side="left", pady=(8, 0))
         self.l_status = ttk.Label(top, text="Zatrzymana", foreground=MUTED, background=BG, font=("Segoe UI", 11))
         self.l_status.pack(side="right")
 
@@ -105,6 +106,9 @@ class Okno:
         self.b_start.pack(side="left")
         ttk.Button(b, text="■  Stop", command=self.zatrzymaj).pack(side="left", padx=8)
         ttk.Button(b, text="Token – jak?", command=self.pomoc_token).pack(side="right")
+        self.b_akt = ttk.Button(b, text="⬆ Aktualizuj", style="Acc.TButton", command=self.aktualizuj)
+        self._akt = None
+        threading.Thread(target=self._sprawdz_akt, daemon=True).start()
 
         lg = ttk.Frame(root, padding=(18, 6, 18, 16))
         lg.pack(fill="both", expand=True)
@@ -143,6 +147,10 @@ class Okno:
                     self.l_status.configure(text=v, foreground=kol)
                 elif k == "slysze":
                     self.l_slysze.configure(text=v)
+                elif k == "akt":
+                    self.b_akt.configure(text="⬆ Aktualizuj do " + v)
+                    self.b_akt.pack(side="right", padx=8)
+                    self.t_log.insert("end", "Jest nowa wersja %s – kliknij „Aktualizuj”.\n" % v)
         except queue.Empty:
             pass
         self.bar["value"] = 100 * getattr(self, "_poziom", 0)
@@ -191,6 +199,25 @@ class Okno:
         if self.watek and self.watek.is_alive():
             self.watek.join(timeout=3)
         self.watek = None
+
+    def _sprawdz_akt(self):
+        a = Z.sprawdz_aktualizacje()
+        if a:
+            self._akt = a
+            self.q.put(("akt", a[0]))
+
+    def aktualizuj(self):
+        if not self._akt:
+            return
+        if not messagebox.askyesno("Zofia", "Pobrać i zainstalować wersję %s? Zofia uruchomi się ponownie." % self._akt[0]):
+            return
+        self.zatrzymaj()
+        self.log("Pobieram %s…" % self._akt[0])
+        self.root.update()
+        try:
+            Z.aktualizuj(self._akt[1])
+        except Exception as e:
+            messagebox.showerror("Zofia", "Nie udało się zaktualizować: %s" % e)
 
     def pomoc_token(self):
         messagebox.showinfo("Token Home Assistanta",

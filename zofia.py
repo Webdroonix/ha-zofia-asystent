@@ -34,7 +34,7 @@ import webbrowser
 import zipfile
 from collections import deque
 
-WERSJA = "0.2.3-beta"
+WERSJA = "0.2.4-beta"
 KATALOG = (os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Zofia") if getattr(sys, "frozen", False)
            else os.path.dirname(os.path.abspath(__file__)))
 os.makedirs(KATALOG, exist_ok=True)
@@ -347,10 +347,26 @@ class Komputer:
         t = tekst.strip().rstrip(".!?")
         n = bez_ogonkow(t)
 
-        m = re.match(r"^(otworz|uruchom|wlacz|odpal|odpalaj)\s+(.+)$", n)
-        if m and not re.search(r"\b(swiatl|lamp|tryb|telewizor|radio|odkurzacz|grazyn|piec|ogrzewan)", n):
+        # głośność / wyciszenie (także gdy STT usłyszy „cisz mi dźwięk”)
+        if re.search(r"\b(wycisz|cisz|wylacz (dzwiek|glos)|mute)\w*", n) and not re.search(r"\b(swiatl|lamp|telewizor|radio|nest)", n):
+            klawisz(VK["mute"])
+            return ""
+        if re.search(r"\b(scisz|przycisz|ciszej)", n) and not re.search(r"\b(telewizor|radio|nest)", n):
+            for _ in range(5):
+                klawisz(VK["vol_down"])
+            return ""
+        if re.search(r"\b(glosniej|podglos)", n) and not re.search(r"\b(telewizor|radio|nest)", n):
+            for _ in range(5):
+                klawisz(VK["vol_up"])
+            return ""
+
+        na_pc = bool(re.search(r"\bna (moim |tym )?(komputerze|kompie|laptopie|pc|pecie)\b", n))
+        m = re.match(r"^(otworz|uruchom|wlacz|odpal|odpar|odpalaj|wystartuj|zapusc|wejdz w)\s+(.+)$", n)
+        if m and (na_pc or not re.search(r"\b(swiatl|lamp|tryb|telewizor|radio|odkurzacz|grazyn|piec|ogrzewan)", n)):
             cel = t.split(None, 1)[1]
-            cel = re.sub(r"(?i)^(mi\s+)?(aplikacj[eęai]|apk[eęa]|program(u)?|gr[eęy]|stron[eęy] internetow[aą])\s+", "", cel).strip()
+            cel = re.sub(r"(?i)\bna (moim |tym )?(komputerze|kompie|laptopie|pc|pecie)\b", " ", cel)
+            cel = re.sub(r"(?i)\b(mi|aplikacj[eęai]|aplikacja|apk[eęa]|program(u)?|gr[eęy]|stron[eęy] internetow[aą])\b", " ", cel)
+            cel = re.sub(r"\s+", " ", cel).strip(" .,")
             cel_n = bez_ogonkow(cel)
             mm = re.match(r"^(youtube|yt)\s*(.*)$", cel_n)
             if mm:
@@ -375,7 +391,7 @@ class Komputer:
                 else:
                     subprocess.Popen(sciezka, shell=True)
                 return "Otwieram " + nazwa + "."
-            if n.startswith(("otworz", "uruchom", "odpal")):
+            if na_pc or n.startswith(("otworz", "uruchom", "odpal", "odpar", "wystartuj", "zapusc")):
                 return "Nie znalazłam na komputerze programu " + cel + "."
             return None   # „włącz …” bez pasującego programu – może to coś w domu
 
@@ -715,6 +731,43 @@ def utnij_imie(tekst, cfg):
     slowa = "|".join(re.escape(w) for w in cfg["slowa_budzace"]) + r"|zofi\w*|zosi\w*|sofi\w*|zofj\w*"
     t = re.sub(r"(?i)^\W*(hej\W+|hey\W+)?(" + slowa + r")\b[\s,.!?:;-]*", "", t).strip()
     return t
+
+
+REPO = "Webdroonix/ha-zofia-asystent"
+
+
+def _wersja_krotka(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v)[:3])
+
+
+def sprawdz_aktualizacje():
+    """Zwraca (tag, url_exe) gdy na GitHubie jest nowsza wersja, inaczej None."""
+    try:
+        req = urllib.request.Request("https://api.github.com/repos/%s/releases/latest" % REPO, headers={"User-Agent": "Zofia"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            d = json.loads(r.read().decode("utf-8"))
+        tag = d.get("tag_name", "")
+        url = next((a["browser_download_url"] for a in d.get("assets", []) if a["name"].lower() == "zofia.exe"), None)
+        if url and _wersja_krotka(tag) > _wersja_krotka(WERSJA):
+            return tag, url
+    except Exception as e:
+        log("Sprawdzanie aktualizacji:", e)
+    return None
+
+
+def aktualizuj(url):
+    """Pobiera nowy Zofia.exe, podmienia bieżący plik i uruchamia go ponownie (tylko wersja .exe)."""
+    if not getattr(sys, "frozen", False):
+        raise RuntimeError("Aktualizacja automatyczna działa w Zofia.exe (w wersji z Pythona pobierz nowe pliki z GitHuba).")
+    exe = sys.executable
+    nowy = exe + ".nowy"
+    urllib.request.urlretrieve(url, nowy)
+    bat = os.path.join(tempfile.gettempdir(), "zofia_aktualizacja.bat")
+    with open(bat, "w", encoding="utf-8") as f:
+        f.write('@echo off\r\nping 127.0.0.1 -n 3 >nul\r\n:p\r\nmove /y "%s" "%s" >nul 2>nul || (ping 127.0.0.1 -n 2 >nul & goto p)\r\n'
+                'start "" "%s" --start\r\ndel "%%~f0"\r\n' % (nowy, exe, exe))
+    subprocess.Popen(["cmd", "/c", bat], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    os._exit(0)
 
 
 def status(t):
